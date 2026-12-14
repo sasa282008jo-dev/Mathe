@@ -72,12 +72,12 @@ function canWrite(op, c, id, u, nd, old) {
   if (c === 'chat') {
     if (op === 'delete') return u.admin || (isOk(u) && !!old && old.uid === u.uid);
     if (!isOk(u)) return false;
-    if (op === 'create') return chatOpen() && nd.uid === u.uid && Object.keys(nd).every(k => ['uid', 'name', 'text', 'type', 'ref', 'ts'].includes(k));
+    if (op === 'create') return chatOpen() && !(dget('users', u.uid) || {}).muted && nd.uid === u.uid && Object.keys(nd).every(k => ['uid', 'name', 'text', 'type', 'ref', 'ts'].includes(k));
     return !!old && old.uid === u.uid && changed(old, nd).every(k => k === 'text' || k === 'edited');
   }
   if (c === 'summaries') {
     if (op === 'delete') return u.admin || (isOk(u) && !!old && old.uid === u.uid);
-    return op === 'create' && isOk(u) && chatOpen() && nd.uid === u.uid && String(nd.img || '').length < 950000;
+    return op === 'create' && isOk(u) && chatOpen() && !(dget('users', u.uid) || {}).muted && nd.uid === u.uid && String(nd.img || '').length < 950000;
   }
   return false;
 }
@@ -94,7 +94,9 @@ app.post('/api/login', (req, res) => {
   const { phone, password } = req.body || {};
   const a = db.prepare('SELECT * FROM accounts WHERE phone=?').get(String(phone || ''));
   if (!a || !safe(hp(password || '', a.salt), a.hash)) { tries.get(req.ip).push(Date.now()); return err(res, 401, 'auth/invalid-credential'); }
-  setSess(req, res, a.uid); res.json({ uid: a.uid, phone: a.phone });
+  setSess(req, res, a.uid);
+  const lu = dget('users', a.uid); if (lu) { lu.lastLogin = now(); dset('users', a.uid, lu); bump('users'); }
+  res.json({ uid: a.uid, phone: a.phone });
 });
 app.post('/api/register', (req, res) => {
   if (process.env.ALLOW_SIGNUP === '0') return err(res, 403, 'signup-closed');
@@ -179,6 +181,40 @@ app.get('/files/:name', (req, res) => {
   const n = path.basename(req.params.name);
   if (!n.startsWith('pub-') && !isOk(getUser(req))) return res.sendStatus(401);
   res.sendFile(path.join(UP, n), e => { if (e && !res.headersSent) res.sendStatus(404); });
+});
+
+/* ---- التحكم في الحسابات (للأدمن فقط) ---- */
+app.patch('/api/admin/user/:uid', adminOnly, (req, res) => {
+  const { uid } = req.params, a = db.prepare('SELECT * FROM accounts WHERE uid=?').get(uid);
+  if (!a) return err(res, 404, 'not-found');
+  const b = req.body || {}, u = dget('users', uid) || {};
+  try {
+    if (b.phone !== undefined) {
+      const p = String(b.phone); if (!/^\d{8,15}$/.test(p)) return err(res, 400, 'bad-phone');
+      db.prepare('UPDATE accounts SET phone=? WHERE uid=?').run(p, uid); u.phone = p;
+    }
+    if (b.name !== undefined) { const n = String(b.name).trim().slice(0, 40); if (!n) return err(res, 400, 'bad-name'); u.name = n; }
+    if (b.password !== undefined) {
+      if (String(b.password).length < 6) return err(res, 400, 'weak-password');
+      const salt = crypto.randomBytes(8).toString('hex');
+      db.prepare('UPDATE accounts SET salt=?, hash=? WHERE uid=?').run(salt, hp(b.password, salt), uid);
+    }
+  } catch (e) { return err(res, 409, 'phone-taken'); }
+  dset('users', uid, u); bump('users'); res.json({ ok: 1 });
+});
+app.delete('/api/admin/user/:uid', adminOnly, (req, res) => {
+  const { uid } = req.params, a = db.prepare('SELECT admin FROM accounts WHERE uid=?').get(uid);
+  if (!a) return err(res, 404, 'not-found');
+  if (a.admin) return err(res, 400, 'cannot-delete-admin');
+  db.prepare('DELETE FROM accounts WHERE uid=?').run(uid);
+  for (const c of ['users', 'codes', 'chat', 'summaries']) {
+    for (const r of db.prepare('SELECT id,data FROM docs WHERE col=?').all(c)) {
+      const d = JSON.parse(r.data);
+      if (c === 'users' ? r.id === uid : d.uid === uid) db.prepare('DELETE FROM docs WHERE col=? AND id=?').run(c, r.id);
+    }
+    bump(c);
+  }
+  res.json({ ok: 1 });
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
